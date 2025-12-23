@@ -1,0 +1,1100 @@
+#!/bin/bash
+
+# ============================================================================
+# SSHM - SSH Manager for macOS
+# Version: 1.0.0
+# Author: Claude (Anthropic)
+# 
+# A comprehensive SSH management tool with aliases, key management,
+# and interactive help.
+# ============================================================================
+
+set -e
+
+# Configuration
+SSHM_DIR="$HOME/.sshm"
+KEYS_FILE="$SSHM_DIR/keys.json"
+HOSTS_FILE="$SSHM_DIR/hosts.json"
+SSH_DIR="$HOME/.ssh"
+VERSION="1.0.0"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+PURPLE='\033[0;35m'
+NC='\033[0m' # No Color
+BOLD='\033[1m'
+
+# ============================================================================
+# UTILITY FUNCTIONS
+# ============================================================================
+
+print_success() { echo -e "${GREEN}✓${NC} $1"; }
+print_error() { echo -e "${RED}✗${NC} $1" >&2; }
+print_warning() { echo -e "${YELLOW}⚠${NC} $1"; }
+print_info() { echo -e "${BLUE}ℹ${NC} $1"; }
+print_header() { echo -e "\n${BOLD}${CYAN}$1${NC}"; }
+
+# Initialize SSHM directory and files
+init_sshm() {
+    mkdir -p "$SSHM_DIR"
+    mkdir -p "$SSH_DIR"
+    chmod 700 "$SSH_DIR"
+    
+    if [[ ! -f "$KEYS_FILE" ]]; then
+        echo '{"keys":{}}' > "$KEYS_FILE"
+    fi
+    
+    if [[ ! -f "$HOSTS_FILE" ]]; then
+        echo '{"hosts":{}}' > "$HOSTS_FILE"
+    fi
+}
+
+# Check if jq is installed
+check_dependencies() {
+    if ! command -v jq &> /dev/null; then
+        print_error "jq is required but not installed."
+        echo "Install with: brew install jq"
+        exit 1
+    fi
+}
+
+# Check if alias/name already exists
+check_name_exists() {
+    local name="$1"
+    local type="$2"  # "key" or "host"
+    
+    # Check in keys
+    if [[ "$type" == "key" || "$type" == "all" ]]; then
+        # Check key names
+        if jq -e ".keys[\"$name\"]" "$KEYS_FILE" > /dev/null 2>&1; then
+            return 0
+        fi
+        # Check key aliases
+        local key_with_alias=$(jq -r ".keys | to_entries[] | select(.value.aliases | index(\"$name\")) | .key" "$KEYS_FILE" 2>/dev/null)
+        if [[ -n "$key_with_alias" ]]; then
+            return 0
+        fi
+    fi
+    
+    # Check in hosts
+    if [[ "$type" == "host" || "$type" == "all" ]]; then
+        if jq -e ".hosts[\"$name\"]" "$HOSTS_FILE" > /dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    
+    return 1
+}
+
+# Get key path by name or alias
+get_key_path() {
+    local identifier="$1"
+    
+    # First check if it's a direct key name
+    local path=$(jq -r ".keys[\"$identifier\"].path // empty" "$KEYS_FILE")
+    if [[ -n "$path" ]]; then
+        echo "$path"
+        return 0
+    fi
+    
+    # Check if it's an alias
+    local key_name=$(jq -r ".keys | to_entries[] | select(.value.aliases | index(\"$identifier\")) | .key" "$KEYS_FILE")
+    if [[ -n "$key_name" ]]; then
+        path=$(jq -r ".keys[\"$key_name\"].path" "$KEYS_FILE")
+        echo "$path"
+        return 0
+    fi
+    
+    return 1
+}
+
+# Get host details by name or alias
+get_host_details() {
+    local identifier="$1"
+    
+    if jq -e ".hosts[\"$identifier\"]" "$HOSTS_FILE" > /dev/null 2>&1; then
+        jq -r ".hosts[\"$identifier\"]" "$HOSTS_FILE"
+        return 0
+    fi
+    
+    return 1
+}
+
+# ============================================================================
+# KEY MANAGEMENT
+# ============================================================================
+
+key_add() {
+    local name="$1"
+    local path="$2"
+    
+    if [[ -z "$name" ]]; then
+        print_error "Key name is required."
+        echo "Usage: sshm key add <name> [path]"
+        return 1
+    fi
+    
+    # Check if name already exists
+    if check_name_exists "$name" "all"; then
+        print_error "Name or alias '$name' already exists."
+        return 1
+    fi
+    
+    # If no path provided, generate new key
+    if [[ -z "$path" ]]; then
+        path="$SSH_DIR/id_$name"
+        
+        if [[ -f "$path" ]]; then
+            print_warning "Key file already exists at $path"
+            read -p "Overwrite? (y/N): " confirm
+            if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+                return 1
+            fi
+            rm -f "$path" "$path.pub"
+        fi
+        
+        print_info "Generating new SSH key..."
+        ssh-keygen -t ed25519 -f "$path" -C "$name@sshm"
+    else
+        # Expand path
+        path="${path/#\~/$HOME}"
+        
+        if [[ ! -f "$path" ]]; then
+            print_error "Key file not found: $path"
+            return 1
+        fi
+    fi
+    
+    # Add to keys.json
+    local tmp=$(mktemp)
+    jq ".keys[\"$name\"] = {\"path\": \"$path\", \"aliases\": [], \"created\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" "$KEYS_FILE" > "$tmp"
+    mv "$tmp" "$KEYS_FILE"
+    
+    print_success "Key '$name' added successfully."
+    echo "  Path: $path"
+}
+
+key_list() {
+    print_header "SSH Keys"
+    
+    local keys=$(jq -r '.keys | to_entries[] | "\(.key)|\(.value.path)|\(.value.aliases | join(", "))"' "$KEYS_FILE" 2>/dev/null)
+    
+    if [[ -z "$keys" ]]; then
+        print_info "No keys registered. Use 'sshm key add <name>' to add one."
+        return 0
+    fi
+    
+    printf "\n${BOLD}%-20s %-40s %s${NC}\n" "NAME" "PATH" "ALIASES"
+    echo "────────────────────────────────────────────────────────────────────────────────"
+    
+    while IFS='|' read -r name path aliases; do
+        # Check if key file exists
+        if [[ -f "$path" ]]; then
+            status="${GREEN}●${NC}"
+        else
+            status="${RED}●${NC}"
+        fi
+        printf "$status %-19s %-40s ${CYAN}%s${NC}\n" "$name" "$path" "$aliases"
+    done <<< "$keys"
+    
+    echo ""
+    echo -e "${GREEN}●${NC} = Key exists  ${RED}●${NC} = Key missing"
+}
+
+key_remove() {
+    local name="$1"
+    
+    if [[ -z "$name" ]]; then
+        print_error "Key name is required."
+        return 1
+    fi
+    
+    if ! jq -e ".keys[\"$name\"]" "$KEYS_FILE" > /dev/null 2>&1; then
+        print_error "Key '$name' not found."
+        return 1
+    fi
+    
+    local path=$(jq -r ".keys[\"$name\"].path" "$KEYS_FILE")
+    
+    read -p "Remove key '$name'? This will NOT delete the key file. (y/N): " confirm
+    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+        return 1
+    fi
+    
+    local tmp=$(mktemp)
+    jq "del(.keys[\"$name\"])" "$KEYS_FILE" > "$tmp"
+    mv "$tmp" "$KEYS_FILE"
+    
+    print_success "Key '$name' removed from SSHM."
+    print_info "Key file still exists at: $path"
+}
+
+key_alias_add() {
+    local key_name="$1"
+    local alias_name="$2"
+    
+    if [[ -z "$key_name" || -z "$alias_name" ]]; then
+        print_error "Both key name and alias are required."
+        echo "Usage: sshm key alias add <key-name> <alias>"
+        return 1
+    fi
+    
+    # Check if key exists
+    if ! jq -e ".keys[\"$key_name\"]" "$KEYS_FILE" > /dev/null 2>&1; then
+        print_error "Key '$key_name' not found."
+        return 1
+    fi
+    
+    # Check if alias already exists
+    if check_name_exists "$alias_name" "all"; then
+        print_error "Name or alias '$alias_name' already exists."
+        return 1
+    fi
+    
+    # Add alias
+    local tmp=$(mktemp)
+    jq ".keys[\"$key_name\"].aliases += [\"$alias_name\"]" "$KEYS_FILE" > "$tmp"
+    mv "$tmp" "$KEYS_FILE"
+    
+    print_success "Alias '$alias_name' added to key '$key_name'."
+}
+
+key_alias_remove() {
+    local key_name="$1"
+    local alias_name="$2"
+    
+    if [[ -z "$key_name" || -z "$alias_name" ]]; then
+        print_error "Both key name and alias are required."
+        return 1
+    fi
+    
+    # Check if key exists
+    if ! jq -e ".keys[\"$key_name\"]" "$KEYS_FILE" > /dev/null 2>&1; then
+        print_error "Key '$key_name' not found."
+        return 1
+    fi
+    
+    # Remove alias
+    local tmp=$(mktemp)
+    jq ".keys[\"$key_name\"].aliases -= [\"$alias_name\"]" "$KEYS_FILE" > "$tmp"
+    mv "$tmp" "$KEYS_FILE"
+    
+    print_success "Alias '$alias_name' removed from key '$key_name'."
+}
+
+key_alias_list() {
+    local key_name="$1"
+    
+    if [[ -z "$key_name" ]]; then
+        # List all keys with their aliases
+        key_list
+        return 0
+    fi
+    
+    if ! jq -e ".keys[\"$key_name\"]" "$KEYS_FILE" > /dev/null 2>&1; then
+        print_error "Key '$key_name' not found."
+        return 1
+    fi
+    
+    print_header "Aliases for key '$key_name'"
+    local aliases=$(jq -r ".keys[\"$key_name\"].aliases[]" "$KEYS_FILE" 2>/dev/null)
+    
+    if [[ -z "$aliases" ]]; then
+        print_info "No aliases defined."
+    else
+        echo "$aliases" | while read -r alias; do
+            echo "  • $alias"
+        done
+    fi
+}
+
+key_regenerate() {
+    local name="$1"
+    
+    if [[ -z "$name" ]]; then
+        print_error "Key name is required."
+        return 1
+    fi
+    
+    if ! jq -e ".keys[\"$name\"]" "$KEYS_FILE" > /dev/null 2>&1; then
+        print_error "Key '$name' not found."
+        return 1
+    fi
+    
+    local old_path=$(jq -r ".keys[\"$name\"].path" "$KEYS_FILE")
+    local aliases=$(jq -c ".keys[\"$name\"].aliases" "$KEYS_FILE")
+    
+    print_warning "This will replace the existing SSH key."
+    print_warning "All servers using this key will need to be updated!"
+    read -p "Continue? (y/N): " confirm
+    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+        return 1
+    fi
+    
+    # Backup old key
+    if [[ -f "$old_path" ]]; then
+        local backup="${old_path}.backup.$(date +%Y%m%d_%H%M%S)"
+        cp "$old_path" "$backup"
+        cp "${old_path}.pub" "${backup}.pub" 2>/dev/null || true
+        print_info "Old key backed up to: $backup"
+    fi
+    
+    # Generate new key
+    rm -f "$old_path" "${old_path}.pub"
+    ssh-keygen -t ed25519 -f "$old_path" -C "$name@sshm-regenerated-$(date +%Y%m%d)"
+    
+    # Update timestamp
+    local tmp=$(mktemp)
+    jq ".keys[\"$name\"].regenerated = \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"" "$KEYS_FILE" > "$tmp"
+    mv "$tmp" "$KEYS_FILE"
+    
+    print_success "Key '$name' regenerated successfully."
+    echo ""
+    print_info "New public key:"
+    cat "${old_path}.pub"
+    echo ""
+    print_warning "Don't forget to update this key on all servers!"
+}
+
+key_show() {
+    local identifier="$1"
+    
+    if [[ -z "$identifier" ]]; then
+        print_error "Key name or alias is required."
+        return 1
+    fi
+    
+    local path=$(get_key_path "$identifier")
+    
+    if [[ -z "$path" ]]; then
+        print_error "Key '$identifier' not found."
+        return 1
+    fi
+    
+    if [[ -f "${path}.pub" ]]; then
+        print_header "Public key for '$identifier'"
+        cat "${path}.pub"
+    else
+        print_error "Public key file not found: ${path}.pub"
+        return 1
+    fi
+}
+
+# ============================================================================
+# HOST MANAGEMENT
+# ============================================================================
+
+host_add() {
+    local alias_name="$1"
+    local connection="$2"
+    local port="$3"
+    local key_identifier="$4"
+    
+    if [[ -z "$alias_name" || -z "$connection" ]]; then
+        print_error "Alias and connection (user@host) are required."
+        echo "Usage: sshm host add <alias> <user@host> [port] [key-name/alias]"
+        return 1
+    fi
+    
+    # Check if alias already exists
+    if check_name_exists "$alias_name" "host"; then
+        print_error "Host alias '$alias_name' already exists."
+        return 1
+    fi
+    
+    # Parse user@host
+    local user="${connection%@*}"
+    local host="${connection#*@}"
+    
+    if [[ "$user" == "$host" ]]; then
+        user="root"  # Default user if not specified
+    fi
+    
+    # Set default port
+    port="${port:-22}"
+    
+    # Validate key if provided
+    local key_path=""
+    if [[ -n "$key_identifier" ]]; then
+        key_path=$(get_key_path "$key_identifier")
+        if [[ -z "$key_path" ]]; then
+            print_error "Key '$key_identifier' not found."
+            return 1
+        fi
+    fi
+    
+    # Add to hosts.json
+    local tmp=$(mktemp)
+    jq ".hosts[\"$alias_name\"] = {
+        \"user\": \"$user\",
+        \"host\": \"$host\",
+        \"port\": $port,
+        \"key\": \"$key_identifier\",
+        \"key_path\": \"$key_path\",
+        \"created\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"
+    }" "$HOSTS_FILE" > "$tmp"
+    mv "$tmp" "$HOSTS_FILE"
+    
+    print_success "Host '$alias_name' added successfully."
+    echo "  Connection: $user@$host:$port"
+    [[ -n "$key_identifier" ]] && echo "  Key: $key_identifier ($key_path)"
+}
+
+host_list() {
+    print_header "SSH Hosts"
+    
+    local hosts=$(jq -r '.hosts | to_entries[] | "\(.key)|\(.value.user)|\(.value.host)|\(.value.port)|\(.value.key)"' "$HOSTS_FILE" 2>/dev/null)
+    
+    if [[ -z "$hosts" ]]; then
+        print_info "No hosts registered. Use 'sshm host add <alias> <user@host>' to add one."
+        return 0
+    fi
+    
+    printf "\n${BOLD}%-20s %-15s %-30s %-8s %s${NC}\n" "ALIAS" "USER" "HOST" "PORT" "KEY"
+    echo "────────────────────────────────────────────────────────────────────────────────────"
+    
+    while IFS='|' read -r alias user host port key; do
+        key_display="${key:-${YELLOW}(none)${NC}}"
+        printf "%-20s %-15s %-30s %-8s ${CYAN}%s${NC}\n" "$alias" "$user" "$host" "$port" "$key_display"
+    done <<< "$hosts"
+}
+
+host_edit() {
+    local alias_name="$1"
+    
+    if [[ -z "$alias_name" ]]; then
+        print_error "Host alias is required."
+        return 1
+    fi
+    
+    if ! jq -e ".hosts[\"$alias_name\"]" "$HOSTS_FILE" > /dev/null 2>&1; then
+        print_error "Host '$alias_name' not found."
+        return 1
+    fi
+    
+    local current=$(jq -r ".hosts[\"$alias_name\"]" "$HOSTS_FILE")
+    local current_user=$(echo "$current" | jq -r '.user')
+    local current_host=$(echo "$current" | jq -r '.host')
+    local current_port=$(echo "$current" | jq -r '.port')
+    local current_key=$(echo "$current" | jq -r '.key // empty')
+    
+    print_header "Editing host '$alias_name'"
+    echo "Press Enter to keep current value."
+    echo ""
+    
+    read -p "User [$current_user]: " new_user
+    new_user="${new_user:-$current_user}"
+    
+    read -p "Host [$current_host]: " new_host
+    new_host="${new_host:-$current_host}"
+    
+    read -p "Port [$current_port]: " new_port
+    new_port="${new_port:-$current_port}"
+    
+    read -p "Key [${current_key:-none}]: " new_key
+    new_key="${new_key:-$current_key}"
+    
+    # Validate and get key path
+    local key_path=""
+    if [[ -n "$new_key" && "$new_key" != "none" ]]; then
+        key_path=$(get_key_path "$new_key")
+        if [[ -z "$key_path" ]]; then
+            print_error "Key '$new_key' not found."
+            return 1
+        fi
+    fi
+    
+    # Update hosts.json
+    local tmp=$(mktemp)
+    jq ".hosts[\"$alias_name\"] = {
+        \"user\": \"$new_user\",
+        \"host\": \"$new_host\",
+        \"port\": $new_port,
+        \"key\": \"$new_key\",
+        \"key_path\": \"$key_path\",
+        \"modified\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"
+    }" "$HOSTS_FILE" > "$tmp"
+    mv "$tmp" "$HOSTS_FILE"
+    
+    print_success "Host '$alias_name' updated."
+}
+
+host_remove() {
+    local alias_name="$1"
+    
+    if [[ -z "$alias_name" ]]; then
+        print_error "Host alias is required."
+        return 1
+    fi
+    
+    if ! jq -e ".hosts[\"$alias_name\"]" "$HOSTS_FILE" > /dev/null 2>&1; then
+        print_error "Host '$alias_name' not found."
+        return 1
+    fi
+    
+    read -p "Remove host '$alias_name'? (y/N): " confirm
+    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+        return 1
+    fi
+    
+    local tmp=$(mktemp)
+    jq "del(.hosts[\"$alias_name\"])" "$HOSTS_FILE" > "$tmp"
+    mv "$tmp" "$HOSTS_FILE"
+    
+    print_success "Host '$alias_name' removed."
+}
+
+host_rename() {
+    local old_name="$1"
+    local new_name="$2"
+    
+    if [[ -z "$old_name" || -z "$new_name" ]]; then
+        print_error "Both old and new alias names are required."
+        echo "Usage: sshm host rename <old-alias> <new-alias>"
+        return 1
+    fi
+    
+    if ! jq -e ".hosts[\"$old_name\"]" "$HOSTS_FILE" > /dev/null 2>&1; then
+        print_error "Host '$old_name' not found."
+        return 1
+    fi
+    
+    if check_name_exists "$new_name" "host"; then
+        print_error "Host alias '$new_name' already exists."
+        return 1
+    fi
+    
+    local tmp=$(mktemp)
+    jq ".hosts[\"$new_name\"] = .hosts[\"$old_name\"] | del(.hosts[\"$old_name\"])" "$HOSTS_FILE" > "$tmp"
+    mv "$tmp" "$HOSTS_FILE"
+    
+    print_success "Host renamed from '$old_name' to '$new_name'."
+}
+
+# ============================================================================
+# CONNECTION COMMANDS
+# ============================================================================
+
+connect() {
+    local alias_name="$1"
+    shift
+    local extra_args="$@"
+    
+    if [[ -z "$alias_name" ]]; then
+        print_error "Host alias is required."
+        echo "Usage: sshm connect <alias> [extra ssh args]"
+        return 1
+    fi
+    
+    # Handle special "local" alias
+    if [[ "$alias_name" == "local" ]]; then
+        print_info "Connecting to localhost..."
+        ssh localhost $extra_args
+        return $?
+    fi
+    
+    if ! jq -e ".hosts[\"$alias_name\"]" "$HOSTS_FILE" > /dev/null 2>&1; then
+        print_error "Host '$alias_name' not found."
+        echo "Use 'sshm host list' to see available hosts."
+        return 1
+    fi
+    
+    local host_data=$(jq -r ".hosts[\"$alias_name\"]" "$HOSTS_FILE")
+    local user=$(echo "$host_data" | jq -r '.user')
+    local host=$(echo "$host_data" | jq -r '.host')
+    local port=$(echo "$host_data" | jq -r '.port')
+    local key_path=$(echo "$host_data" | jq -r '.key_path // empty')
+    
+    # Build SSH command
+    local ssh_cmd="ssh"
+    
+    if [[ -n "$key_path" && -f "$key_path" ]]; then
+        ssh_cmd="$ssh_cmd -i $key_path"
+    fi
+    
+    ssh_cmd="$ssh_cmd -p $port $user@$host $extra_args"
+    
+    print_info "Connecting: $ssh_cmd"
+    eval $ssh_cmd
+}
+
+scp_transfer() {
+    local from="$1"
+    local to="$2"
+    shift 2
+    local extra_args="$@"
+    
+    if [[ -z "$from" || -z "$to" ]]; then
+        print_error "Source and destination are required."
+        echo "Usage: sshm scp <source> <destination> [extra scp args]"
+        echo ""
+        echo "Format: <host-alias>:/path or /local/path"
+        echo "Example: sshm scp myserver:/workspace/output/* ~/Downloads/"
+        return 1
+    fi
+    
+    # Parse source
+    local from_alias="${from%%:*}"
+    local from_path="${from#*:}"
+    local from_host_data=""
+    local from_resolved=""
+    
+    if [[ "$from" == *":"* ]] && jq -e ".hosts[\"$from_alias\"]" "$HOSTS_FILE" > /dev/null 2>&1; then
+        from_host_data=$(jq -r ".hosts[\"$from_alias\"]" "$HOSTS_FILE")
+        local from_user=$(echo "$from_host_data" | jq -r '.user')
+        local from_host=$(echo "$from_host_data" | jq -r '.host')
+        from_resolved="$from_user@$from_host:$from_path"
+    else
+        from_resolved="$from"
+        from_alias=""
+    fi
+    
+    # Parse destination
+    local to_alias="${to%%:*}"
+    local to_path="${to#*:}"
+    local to_host_data=""
+    local to_resolved=""
+    
+    if [[ "$to" == *":"* ]] && jq -e ".hosts[\"$to_alias\"]" "$HOSTS_FILE" > /dev/null 2>&1; then
+        to_host_data=$(jq -r ".hosts[\"$to_alias\"]" "$HOSTS_FILE")
+        local to_user=$(echo "$to_host_data" | jq -r '.user')
+        local to_host=$(echo "$to_host_data" | jq -r '.host')
+        to_resolved="$to_user@$to_host:$to_path"
+    else
+        to_resolved="$to"
+        to_alias=""
+    fi
+    
+    # Get port and key (prefer source host, then destination host)
+    local port="22"
+    local key_path=""
+    
+    if [[ -n "$from_host_data" ]]; then
+        port=$(echo "$from_host_data" | jq -r '.port')
+        key_path=$(echo "$from_host_data" | jq -r '.key_path // empty')
+    elif [[ -n "$to_host_data" ]]; then
+        port=$(echo "$to_host_data" | jq -r '.port')
+        key_path=$(echo "$to_host_data" | jq -r '.key_path // empty')
+    fi
+    
+    # Build SCP command
+    local scp_cmd="scp"
+    
+    if [[ -n "$key_path" && -f "$key_path" ]]; then
+        scp_cmd="$scp_cmd -i $key_path"
+    fi
+    
+    scp_cmd="$scp_cmd -P $port $extra_args \"$from_resolved\" \"$to_resolved\""
+    
+    print_info "Executing: $scp_cmd"
+    eval $scp_cmd
+}
+
+# ============================================================================
+# INTERACTIVE HELP SYSTEM
+# ============================================================================
+
+help_menu() {
+    clear
+    echo -e "${BOLD}${CYAN}"
+    echo "╔═══════════════════════════════════════════════════════════════╗"
+    echo "║                    SSHM - SSH Manager Help                    ║"
+    echo "║                        Version $VERSION                         ║"
+    echo "╚═══════════════════════════════════════════════════════════════╝"
+    echo -e "${NC}"
+    echo ""
+    echo "What would you like help with?"
+    echo ""
+    echo -e "  ${GREEN}1${NC}) Connecting to servers (ssh, scp)"
+    echo -e "  ${GREEN}2${NC}) Managing SSH keys"
+    echo -e "  ${GREEN}3${NC}) Managing host aliases"
+    echo -e "  ${GREEN}4${NC}) Quick reference (all commands)"
+    echo -e "  ${GREEN}5${NC}) Examples and use cases"
+    echo -e "  ${GREEN}q${NC}) Exit help"
+    echo ""
+    read -p "Select option (1-5, q): " choice
+    
+    case "$choice" in
+        1) help_connections ;;
+        2) help_keys ;;
+        3) help_hosts ;;
+        4) help_quick_reference ;;
+        5) help_examples ;;
+        q|Q) return 0 ;;
+        *) help_menu ;;
+    esac
+}
+
+help_connections() {
+    clear
+    print_header "Connecting to Servers"
+    echo ""
+    echo -e "${BOLD}SSH Connection:${NC}"
+    echo "  sshm connect <alias>              Connect to a saved host"
+    echo "  sshm connect <alias> -L 8188:localhost:8188"
+    echo "                                    Connect with port forwarding"
+    echo ""
+    echo -e "${BOLD}SCP Transfer:${NC}"
+    echo "  sshm scp <source> <dest>          Copy files using host aliases"
+    echo ""
+    echo -e "${BOLD}Format:${NC}"
+    echo "  <alias>:/remote/path              Remote path on aliased host"
+    echo "  /local/path                       Local path"
+    echo ""
+    read -p "Press Enter to return to menu..."
+    help_menu
+}
+
+help_keys() {
+    clear
+    print_header "Managing SSH Keys"
+    echo ""
+    echo "What would you like to know about?"
+    echo ""
+    echo -e "  ${GREEN}1${NC}) Adding keys"
+    echo -e "  ${GREEN}2${NC}) Listing keys"
+    echo -e "  ${GREEN}3${NC}) Key aliases"
+    echo -e "  ${GREEN}4${NC}) Regenerating keys"
+    echo -e "  ${GREEN}5${NC}) Removing keys"
+    echo -e "  ${GREEN}b${NC}) Back to main menu"
+    echo ""
+    read -p "Select option: " choice
+    
+    case "$choice" in
+        1)
+            clear
+            print_header "Adding SSH Keys"
+            echo ""
+            echo -e "${BOLD}Add existing key:${NC}"
+            echo "  sshm key add <name> <path>"
+            echo "  Example: sshm key add vast ~/.ssh/id_vastai"
+            echo ""
+            echo -e "${BOLD}Generate new key:${NC}"
+            echo "  sshm key add <name>"
+            echo "  Example: sshm key add production"
+            echo "  (Creates ~/.ssh/id_production)"
+            echo ""
+            read -p "Press Enter to continue..."
+            help_keys
+            ;;
+        2)
+            clear
+            print_header "Listing Keys"
+            echo ""
+            echo "  sshm key list                     List all registered keys"
+            echo "  sshm key show <name/alias>        Show public key"
+            echo ""
+            read -p "Press Enter to continue..."
+            help_keys
+            ;;
+        3)
+            clear
+            print_header "Key Aliases"
+            echo ""
+            echo "One key can have multiple aliases for easier reference."
+            echo ""
+            echo -e "${BOLD}Commands:${NC}"
+            echo "  sshm key alias add <key> <alias>  Add alias to key"
+            echo "  sshm key alias remove <key> <alias> Remove alias"
+            echo "  sshm key alias list [key]         List aliases"
+            echo ""
+            echo -e "${BOLD}Example:${NC}"
+            echo "  sshm key add work ~/.ssh/id_company"
+            echo "  sshm key alias add work company"
+            echo "  sshm key alias add work office"
+            echo "  # Now 'work', 'company', 'office' all refer to same key"
+            echo ""
+            read -p "Press Enter to continue..."
+            help_keys
+            ;;
+        4)
+            clear
+            print_header "Regenerating Keys"
+            echo ""
+            echo "  sshm key regenerate <name>"
+            echo ""
+            echo "This will:"
+            echo "  • Backup the old key (with timestamp)"
+            echo "  • Generate a new key pair"
+            echo "  • Keep the same name and all aliases"
+            echo ""
+            echo -e "${YELLOW}Warning:${NC} You'll need to update the public key on all servers!"
+            echo ""
+            read -p "Press Enter to continue..."
+            help_keys
+            ;;
+        5)
+            clear
+            print_header "Removing Keys"
+            echo ""
+            echo "  sshm key remove <name>"
+            echo ""
+            echo "This removes the key from SSHM but does NOT delete the key file."
+            echo ""
+            read -p "Press Enter to continue..."
+            help_keys
+            ;;
+        b|B) help_menu ;;
+        *) help_keys ;;
+    esac
+}
+
+help_hosts() {
+    clear
+    print_header "Managing Host Aliases"
+    echo ""
+    echo "What would you like to know about?"
+    echo ""
+    echo -e "  ${GREEN}1${NC}) Adding hosts"
+    echo -e "  ${GREEN}2${NC}) Listing hosts"
+    echo -e "  ${GREEN}3${NC}) Editing hosts"
+    echo -e "  ${GREEN}4${NC}) Removing/renaming hosts"
+    echo -e "  ${GREEN}b${NC}) Back to main menu"
+    echo ""
+    read -p "Select option: " choice
+    
+    case "$choice" in
+        1)
+            clear
+            print_header "Adding Hosts"
+            echo ""
+            echo -e "${BOLD}Syntax:${NC}"
+            echo "  sshm host add <alias> <user@host> [port] [key-name]"
+            echo ""
+            echo -e "${BOLD}Examples:${NC}"
+            echo "  sshm host add myserver root@192.168.1.100 22 mykey"
+            echo "  sshm host add aws ubuntu@ec2-xxx.compute.amazonaws.com"
+            echo "  sshm host add local localhost"
+            echo ""
+            read -p "Press Enter to continue..."
+            help_hosts
+            ;;
+        2)
+            clear
+            print_header "Listing Hosts"
+            echo ""
+            echo "  sshm host list                    List all saved hosts"
+            echo ""
+            read -p "Press Enter to continue..."
+            help_hosts
+            ;;
+        3)
+            clear
+            print_header "Editing Hosts"
+            echo ""
+            echo "  sshm host edit <alias>"
+            echo ""
+            echo "Interactive editor to change:"
+            echo "  • User"
+            echo "  • Host/IP"
+            echo "  • Port"
+            echo "  • SSH Key"
+            echo ""
+            read -p "Press Enter to continue..."
+            help_hosts
+            ;;
+        4)
+            clear
+            print_header "Removing/Renaming Hosts"
+            echo ""
+            echo "  sshm host remove <alias>          Remove a host"
+            echo "  sshm host rename <old> <new>      Rename a host alias"
+            echo ""
+            read -p "Press Enter to continue..."
+            help_hosts
+            ;;
+        b|B) help_menu ;;
+        *) help_hosts ;;
+    esac
+}
+
+help_quick_reference() {
+    clear
+    print_header "Quick Reference - All Commands"
+    echo ""
+    echo -e "${BOLD}Connections:${NC}"
+    echo "  sshm connect <alias> [args]       SSH to host"
+    echo "  sshm scp <src> <dst> [args]       SCP with aliases"
+    echo ""
+    echo -e "${BOLD}Key Management:${NC}"
+    echo "  sshm key add <name> [path]        Add/generate key"
+    echo "  sshm key list                     List all keys"
+    echo "  sshm key show <name>              Show public key"
+    echo "  sshm key remove <name>            Remove key from SSHM"
+    echo "  sshm key regenerate <name>        Regenerate key pair"
+    echo "  sshm key alias add <key> <alias>  Add alias"
+    echo "  sshm key alias remove <key> <alias> Remove alias"
+    echo "  sshm key alias list [key]         List aliases"
+    echo ""
+    echo -e "${BOLD}Host Management:${NC}"
+    echo "  sshm host add <alias> <conn> [port] [key]"
+    echo "  sshm host list                    List all hosts"
+    echo "  sshm host edit <alias>            Edit host"
+    echo "  sshm host remove <alias>          Remove host"
+    echo "  sshm host rename <old> <new>      Rename host"
+    echo ""
+    echo -e "${BOLD}Other:${NC}"
+    echo "  sshm help                         Interactive help"
+    echo "  sshm version                      Show version"
+    echo ""
+    read -p "Press Enter to return to menu..."
+    help_menu
+}
+
+help_examples() {
+    clear
+    print_header "Examples and Use Cases"
+    echo ""
+    echo -e "${BOLD}1. Set up a cloud GPU server:${NC}"
+    echo "   sshm key add cloudkey ~/.ssh/id_cloudserver"
+    echo "   sshm host add gpu-server root@192.168.1.100 22 cloudkey"
+    echo "   sshm connect gpu-server"
+    echo ""
+    echo -e "${BOLD}2. Port forwarding (e.g., for web GUI):${NC}"
+    echo "   sshm connect gpu-server -L 8188:localhost:8188"
+    echo ""
+    echo -e "${BOLD}3. Download files:${NC}"
+    echo "   sshm scp gpu-server:/workspace/output/*.png ~/Downloads/"
+    echo ""
+    echo -e "${BOLD}4. Key with multiple aliases:${NC}"
+    echo "   sshm key add main_key ~/.ssh/id_ed25519"
+    echo "   sshm key alias add main_key personal"
+    echo "   sshm key alias add main_key default"
+    echo ""
+    echo -e "${BOLD}5. Regenerate key (security update):${NC}"
+    echo "   sshm key regenerate mykey"
+    echo "   # Old key backed up, new key generated, aliases preserved"
+    echo ""
+    read -p "Press Enter to return to menu..."
+    help_menu
+}
+
+help_short() {
+    echo -e "${BOLD}SSHM - SSH Manager v$VERSION${NC}"
+    echo ""
+    echo "Usage: sshm <command> [options]"
+    echo ""
+    echo "Commands:"
+    echo "  connect <alias>     SSH to a saved host"
+    echo "  scp <src> <dst>     Copy files using host aliases"
+    echo "  key <subcommand>    Manage SSH keys"
+    echo "  host <subcommand>   Manage host aliases"
+    echo "  help                Interactive help menu"
+    echo "  version             Show version"
+    echo ""
+    echo "Run 'sshm help' for interactive help."
+}
+
+# ============================================================================
+# MAIN COMMAND ROUTER
+# ============================================================================
+
+main() {
+    check_dependencies
+    init_sshm
+    
+    local command="$1"
+    shift 2>/dev/null || true
+    
+    case "$command" in
+        connect|c)
+            connect "$@"
+            ;;
+        scp)
+            scp_transfer "$@"
+            ;;
+        key|k)
+            local subcommand="$1"
+            shift 2>/dev/null || true
+            case "$subcommand" in
+                add)
+                    key_add "$@"
+                    ;;
+                list|ls)
+                    key_list
+                    ;;
+                remove|rm)
+                    key_remove "$@"
+                    ;;
+                regenerate|regen)
+                    key_regenerate "$@"
+                    ;;
+                show)
+                    key_show "$@"
+                    ;;
+                alias|a)
+                    local alias_cmd="$1"
+                    shift 2>/dev/null || true
+                    case "$alias_cmd" in
+                        add)
+                            key_alias_add "$@"
+                            ;;
+                        remove|rm)
+                            key_alias_remove "$@"
+                            ;;
+                        list|ls)
+                            key_alias_list "$@"
+                            ;;
+                        *)
+                            print_error "Unknown key alias command: $alias_cmd"
+                            echo "Usage: sshm key alias <add|remove|list>"
+                            ;;
+                    esac
+                    ;;
+                *)
+                    print_error "Unknown key command: $subcommand"
+                    echo "Usage: sshm key <add|list|remove|regenerate|show|alias>"
+                    ;;
+            esac
+            ;;
+        host|h)
+            local subcommand="$1"
+            shift 2>/dev/null || true
+            case "$subcommand" in
+                add)
+                    host_add "$@"
+                    ;;
+                list|ls)
+                    host_list
+                    ;;
+                edit)
+                    host_edit "$@"
+                    ;;
+                remove|rm)
+                    host_remove "$@"
+                    ;;
+                rename)
+                    host_rename "$@"
+                    ;;
+                *)
+                    print_error "Unknown host command: $subcommand"
+                    echo "Usage: sshm host <add|list|edit|remove|rename>"
+                    ;;
+            esac
+            ;;
+        help|--help|-h)
+            if [[ -t 0 ]]; then
+                help_menu
+            else
+                help_short
+            fi
+            ;;
+        version|--version|-v)
+            echo "SSHM v$VERSION"
+            ;;
+        "")
+            help_short
+            ;;
+        *)
+            print_error "Unknown command: $command"
+            help_short
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
